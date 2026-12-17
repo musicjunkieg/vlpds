@@ -1,0 +1,4 @@
+{
+  "setup": "cargo fetch --locked && cd ui && npm ci --no-audit --no-fund && npm run build",
+  "ports": 2
+}
