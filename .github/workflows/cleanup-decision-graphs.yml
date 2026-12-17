@@ -1,0 +1,105 @@
+# Template-managed replacement for the workflow `deciduous init` writes
+# (it skips files that already exist, and new-project copies the template
+# first). update-project-from-template overwrites deciduous's original.
+#
+# After a PR merges, removes the decision-graph PNG/DOT files it used for
+# review, on a branch, and opens a cleanup PR. Differences from deciduous's
+# version: least-privilege `permissions:`, actions pinned by SHA, only
+# tracked graph files are removed (no `git add -A`), PR numbers reach the
+# shell through env, and fork PRs are skipped.
+#
+# Opening the PR needs the org/repo setting "Allow GitHub Actions to create
+# and approve pull requests". Work-Right has it off (2026-11), so the job
+# pushes the branch and leaves a warning with a link to open the PR by hand.
+#
+# Jira projects: the cleanup PR is exempt from the "Jira key in PR title"
+# check. Opened by hand, the check runs and exempts it by branch name;
+# pushed by this job, no workflow runs on it, so the job reports the check
+# itself on each commit it pushes (statuses: write).
+name: Cleanup Decision Graph PNGs
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  cleanup:
+    # Merged (not just closed) PRs from this repo only.
+    if: >-
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Remove decision graph PNGs and their DOT files
+        id: find
+        run: |
+          set -euo pipefail
+          # Tracked files only, matched on the file name (as deciduous's
+          # `find -name` did), so a decision-graphs/ folder's other PNGs stay.
+          found=false
+          while IFS= read -r -d '' png; do
+            found=true
+            git rm -q -- "$png"
+            echo "Removed: $png"
+            dot="${png%.png}.dot"
+            if git ls-files --error-unmatch -- "$dot" >/dev/null 2>&1; then
+              git rm -q -- "$dot"
+              echo "Removed: $dot"
+            fi
+          done < <(git ls-files -z -- ':(glob)**/decision-graph*.png' ':(glob)**/deciduous-graph*.png')
+          [ "$found" = true ] || echo "No decision graph PNGs found"
+          echo "found=$found" >> "$GITHUB_OUTPUT"
+
+      - name: Push cleanup branch and open PR
+        if: steps.find.outputs.found == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE: ${{ github.event.repository.default_branch }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          branch="cleanup/decision-graphs-pr-${PR_NUMBER}"
+          title="chore: cleanup decision graph assets from PR #${PR_NUMBER}"
+          git switch -c "$branch"
+          # Only the removals staged above.
+          git commit -q -m "$title"
+          # The branch is this job's own, one per PR; --force lets a re-run
+          # replace a cleanup branch an earlier run left unmerged.
+          git push --force origin "$branch"
+
+          # Pushes and PRs made with this token start no workflows, so a Jira
+          # project's required "Jira key in PR title" check would never
+          # report on this commit, and the PR would wait forever. Report it
+          # for every pushed commit (re-runs too). The cleanup PR is exempt
+          # anyway: see scripts/check_pr_title.py.
+          if [ -f .project-template.json ] && jq -e '.tracker == "jira"' .project-template.json >/dev/null; then
+            gh api -X POST "repos/${REPO}/statuses/$(git rev-parse HEAD)" \
+              -f state=success -f context="Jira key in PR title" \
+              -f description="Exempt: decision-graph cleanup PR" >/dev/null \
+              || echo "::warning::Couldn't report the Jira key check; the cleanup PR may wait on it."
+          fi
+
+          body="Automated cleanup of decision graph PNG/DOT files used in PR #${PR_NUMBER}. They served their purpose for review."
+          if gh pr create --title "$title" --body "$body" --head "$branch" --base "$BASE"; then
+            gh pr merge "$branch" --auto --squash --delete-branch \
+              || echo "Auto-merge not enabled; merge the cleanup PR by hand."
+          else
+            url="https://github.com/${REPO}/compare/${BASE}...${branch}?expand=1"
+            echo "::warning::Couldn't open the cleanup PR (it may already be open, or Actions may not be allowed to create PRs). Open or check it here: ${url}"
+            echo "Cleanup branch pushed. Open the PR: ${url}" >> "$GITHUB_STEP_SUMMARY"
+          fi
